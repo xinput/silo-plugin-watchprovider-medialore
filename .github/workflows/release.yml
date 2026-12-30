@@ -72,7 +72,7 @@ jobs:
       - name: Build release notes
         # Markdown notes grouped into Features, Fixes, Performance,
         # Documentation and Maintenance (see the script header).
-        run: bash .github/scripts/release-notes.sh "release_notes.txt" "- First release: scrobble Silo playback to Medialore."
+        run: bash .github/scripts/release-notes.sh "release_notes.txt" "- First release. Scrobbles Silo playback to Medialore."
 
       - name: Build binaries
         run: make build-all VERSION=${{ steps.bump.outputs.version }}
