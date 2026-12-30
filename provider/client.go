@@ -18,13 +18,12 @@ import (
 
 const (
 	defaultRequestTimeout = 20 * time.Second
-	// Medialore answers webhooks with an empty body or a short message. More
-	// than this is not read.
+	// Medialore answers with a small JSON object. More than this is not read.
 	maxResponseBytes = 64 << 10
 )
 
-// apiClient posts Jellyfin-format webhook payloads to one Medialore user's
-// webhook URL. Medialore identifies the user by the token in the path.
+// apiClient talks to one Medialore user's Silo webhook URL. Medialore
+// identifies the user by the token in the path.
 type apiClient struct {
 	baseURL *url.URL
 	token   string
@@ -66,23 +65,50 @@ func newAPIClient(rawBaseURL, token string, httpClient *http.Client) (*apiClient
 
 func (c *apiClient) webhookURL() string {
 	u := *c.baseURL
-	u.Path = c.baseURL.Path + "/webhook/jellyfin/" + c.token
-	u.RawPath = c.baseURL.EscapedPath() + "/webhook/jellyfin/" + url.PathEscape(c.token)
+	u.Path = c.baseURL.Path + "/webhook/silo/" + c.token
+	u.RawPath = c.baseURL.EscapedPath() + "/webhook/silo/" + url.PathEscape(c.token)
 	return u.String()
 }
 
-// post sends payload to the webhook. A nil fault means Medialore accepted it.
-func (c *apiClient) post(ctx context.Context, payload any) *pluginv1.WatchSyncFault {
+// webhookResult is Medialore's answer to an event.
+type webhookResult struct {
+	// "applied", or "duplicate" for an event id Medialore already applied.
+	Status string `json:"status"`
+}
+
+// accountInfo is Medialore's answer to GET on the webhook URL.
+type accountInfo struct {
+	Username string `json:"username"`
+	Version  string `json:"version"`
+}
+
+// post sends one event. A nil fault means Medialore accepted it.
+func (c *apiClient) post(ctx context.Context, payload any) (webhookResult, *pluginv1.WatchSyncFault) {
+	var result webhookResult
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return invalidRequestFault("could not encode the Medialore webhook payload")
+		return result, invalidRequestFault("could not encode the Medialore webhook payload")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.webhookURL(), bytes.NewReader(body))
+	fault := c.do(ctx, http.MethodPost, bytes.NewReader(body), &result)
+	return result, fault
+}
+
+// account checks the token and returns the Medialore user it belongs to.
+func (c *apiClient) account(ctx context.Context) (accountInfo, *pluginv1.WatchSyncFault) {
+	var info accountInfo
+	fault := c.do(ctx, http.MethodGet, nil, &info)
+	return info, fault
+}
+
+func (c *apiClient) do(ctx context.Context, method string, body io.Reader, out any) *pluginv1.WatchSyncFault {
+	req, err := http.NewRequestWithContext(ctx, method, c.webhookURL(), body)
 	if err != nil {
 		return invalidRequestFault("could not build the Medialore webhook request")
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "*/*")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "silo-plugin-watchprovider-medialore")
 
 	resp, err := c.http.Do(req)
@@ -93,8 +119,17 @@ func (c *apiClient) post(ctx context.Context, payload any) *pluginv1.WatchSyncFa
 		return temporaryFault("could not reach the Medialore server", 0)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBytes))
-	return faultForStatus(resp)
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if fault := faultForStatus(resp); fault != nil {
+		return fault
+	}
+	if readErr != nil {
+		return temporaryFault("could not read Medialore's answer", 0)
+	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return permanentFault("Medialore's answer is not JSON; check the server URL")
+	}
+	return nil
 }
 
 func faultForStatus(resp *http.Response) *pluginv1.WatchSyncFault {
@@ -108,7 +143,7 @@ func faultForStatus(resp *http.Response) *pluginv1.WatchSyncFault {
 			SafeMessage: "Medialore did not accept the webhook token",
 		}
 	case status == http.StatusNotFound:
-		return permanentFault("Medialore webhook endpoint not found (HTTP 404); check the server URL")
+		return permanentFault("Medialore Silo webhook not found (HTTP 404); check the server URL and update Medialore")
 	case status >= 300 && status < 400:
 		return permanentFault(fmt.Sprintf("Medialore server redirected the request (HTTP %d); enter the final URL", status))
 	case status == http.StatusTooManyRequests:

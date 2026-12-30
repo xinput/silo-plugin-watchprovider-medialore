@@ -13,14 +13,11 @@ The plugin does not import anything from Medialore and does not export watch his
 
 ## How it talks to Medialore
 
-Medialore has no API for scrobbling. It accepts playback events from media servers as webhooks, so the plugin sends the same payloads as Jellyfin's webhook plugin to your Medialore Jellyfin webhook, `POST <server>/webhook/jellyfin/<token>`. Medialore needs no change or extra setting.
+The plugin posts each event to Medialore's Silo webhook, `POST <server>/webhook/silo/<token>`, as one JSON object. Medialore documents the format in `src/integrations/webhooks/silo.py`.
 
-| Silo event | Sent to Medialore |
-| --- | --- |
-| Playback start | `Play` |
-| Playback pause | `Pause` |
-| Playback stop, finished | `Stop` with `UserData.Played = true` and no resume position |
-| Playback stop, unfinished | `Stop` with `UserData.Played = false` and the resume position |
+- **Finished or not:** Medialore trusts Silo's decision. A stop that Silo counts as finished logs the watch; an unfinished stop or a start marks the title in progress; a pause changes only the Now Playing banner.
+- **Watch date:** each event carries the time it happened in Silo, so a stop delivered late is still dated when you watched.
+- **Retries:** each event carries Silo's event id. Medialore ignores an id it already applied and answers `duplicate`, which Silo records as no change, so a retry never logs a second watch.
 
 Titles are matched by their external ids:
 
@@ -28,9 +25,11 @@ Titles are matched by their external ids:
 - **Episodes** need the episode's own TVDB or IMDb id. Medialore finds the show, season and episode from it.
 - Silo rejects an event without a usable id with a message, and does not retry it.
 
-Medialore's own rules apply as for Jellyfin. For example, a stop that comes much sooner after the start than the remaining runtime counts as an aborted start, not a watch.
-
 A start or pause that Silo delivers more than 10 minutes late is skipped, so an old title does not reappear in the Now Playing banner. A late stop is always sent.
+
+## Requirements
+
+A Medialore release with the Silo webhook ([xinput/medialore#21](https://github.com/xinput/medialore/pull/21)). An older Medialore answers 404, and connecting fails with "Medialore Silo webhook not found".
 
 ## Setup
 
@@ -39,7 +38,7 @@ A start or pause that Silo delivers more than 10 minutes late is skipped, so an 
 3. In Silo, upload the binary as a plugin.
 4. In the profile's watch-provider settings, connect **Medialore** with your Medialore server URL (for example `https://medialore.example.com`) and the token.
 
-Silo checks the URL and token when you connect. Each profile can connect to its own Medialore server and user.
+Silo checks the URL and token when you connect and shows the Medialore username. Each profile can connect to its own Medialore server and user. Medialore's Settings → Integrations → Silo tab shows the server URL to enter.
 
 The server URL must be the one Silo can reach. If Medialore answers with a redirect, for example from `http` to `https`, enter the final URL.
 
@@ -49,9 +48,10 @@ Regenerating the token in Medialore disconnects the plugin. Connect again with t
 
 | Medialore answers | Result in Silo |
 | --- | --- |
-| 2xx | Event applied |
+| 2xx `applied` | Event applied |
+| 2xx `duplicate` | No change (Medialore already applied this event) |
 | 401 or 403 | The connection's token is invalid; reconnect |
-| 404 or a redirect | The server URL is wrong; reconnect |
+| 404 or a redirect | The server URL is wrong or Medialore is too old; reconnect |
 | 400 | Event rejected, not retried |
 | 429 | Connection paused for the time Medialore gives, then retried |
 | 5xx or no answer | Event retried later |

@@ -1,12 +1,10 @@
 // Package provider implements Silo's watch_sync_provider.v1 contract for
-// Medialore. It forwards live playback to Medialore's Jellyfin webhook, which
+// Medialore. It forwards live playback to Medialore's Silo webhook, which
 // drives Medialore's Now Playing banner and records finished watches.
 package provider
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"net/http"
 	"strings"
 	"time"
@@ -144,8 +142,10 @@ func (s *Server) applyEvent(ctx context.Context, client *apiClient, event *plugi
 	if reason != "" {
 		return rejected(id, invalidRequestFault(reason)), nil
 	}
-	fault := client.post(ctx, payload)
+	result, fault := client.post(ctx, payload)
 	switch {
+	case fault == nil && result.Status == "duplicate":
+		return noChange(id), nil
 	case fault == nil:
 		return applied(id), nil
 	case fault.GetCode() == pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL,
@@ -180,28 +180,26 @@ func (s *Server) clock() time.Time {
 	return s.now()
 }
 
-// checkConnection sends an event Medialore ignores. Medialore checks the
-// token first, so a 200 proves the URL and token are right.
+// checkConnection asks Medialore which user the token belongs to.
 func checkConnection(ctx context.Context, client *apiClient) (*pluginv1.WatchSyncAccount, *pluginv1.WatchSyncFault) {
 	ctx, cancel := context.WithTimeout(ctx, defaultRequestTimeout)
 	defer cancel()
-	if fault := client.post(ctx, jellyfinPayload{Event: eventConnectionCheck}); fault != nil {
+	info, fault := client.account(ctx)
+	if fault != nil {
 		return nil, fault
 	}
-	return accountFor(client), nil
-}
-
-// accountFor describes the connection. Medialore's webhook does not reveal
-// the username, so the subject is derived from the server and token: it is
-// stable for one connection and changes when the token is regenerated.
-func accountFor(client *apiClient) *pluginv1.WatchSyncAccount {
-	sum := sha256.Sum256([]byte(client.baseURL.String() + "\x00" + client.token))
-	host := client.baseURL.Host
-	return &pluginv1.WatchSyncAccount{
-		ExternalSubject: "medialore-" + hex.EncodeToString(sum[:12]),
-		DisplayName:     "Medialore (" + host + ")",
-		ProfileUrl:      client.baseURL.String(),
+	username := strings.TrimSpace(info.Username)
+	if username == "" {
+		return nil, permanentFault("Medialore did not name the account; check the server URL")
 	}
+	return &pluginv1.WatchSyncAccount{
+		// One Medialore server can have several users, and one Silo
+		// install can connect to several servers.
+		ExternalSubject: client.baseURL.Host + client.baseURL.Path + "/" + username,
+		Username:        username,
+		DisplayName:     username,
+		ProfileUrl:      client.baseURL.String(),
+	}, nil
 }
 
 func configuredBaseURL(config *pluginv1.WatchSyncProviderConfig) string {

@@ -28,7 +28,7 @@
               {
                 "key": "base_url",
                 "label": "Medialore server URL",
-                "description": "Root URL of your Medialore instance, as Silo reaches it. Webhook paths are added automatically.",
+                "description": "Root URL of your Medialore instance, as Silo reaches it. The webhook path is added automatically.",
                 "control": "ADMIN_FORM_CONTROL_TEXT",
                 "placeholder": "https://medialore.example.com",
                 "required": true
@@ -54,7 +54,7 @@
     "display_name": "Medialore Watch Provider",
     "summary": "Scrobble what you watch in Silo to a self-hosted Medialore instance.",
     "description_markdown": "Forwards live playback start, pause, and stop events for movies and episodes to [Medialore](https://github.com/xinput/medialore). Medialore shows the title in its Now Playing banner while it plays and records it in your watch history once Silo counts it as finished.",
-    "setup_markdown": "1. In Medialore, open **Settings → Integrations** and copy the **Token**.\n2. Install this plugin in Silo.\n3. In the profile's watch-provider settings, connect Medialore with your Medialore server URL and that token.",
+    "setup_markdown": "Needs a Medialore release with the Silo webhook.\n\n1. In Medialore, open **Settings → Integrations**, copy the **Token** and the server URL from the **Silo** tab.\n2. Install this plugin in Silo.\n3. In the profile's watch-provider settings, connect Medialore with that server URL and token.",
     "homepage_url": "https://github.com/xinput/medialore",
     "source_url": "https://github.com/xinput/silo-plugin-watchprovider-medialore",
     "support_url": "https://github.com/xinput/silo-plugin-watchprovider-medialore/issues",
