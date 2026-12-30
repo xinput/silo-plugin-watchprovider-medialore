@@ -1,0 +1,66 @@
+{
+  "plugin_id": "xinput.watchprovider.medialore",
+  "version": "0.1.0",
+  "checksum": "__CHECKSUM__",
+  "silo_api_version": "v1",
+  "supported_platforms": [
+    { "os": "darwin", "arch": "arm64" },
+    { "os": "freebsd", "arch": "amd64" },
+    { "os": "freebsd", "arch": "arm64" },
+    { "os": "linux", "arch": "amd64" },
+    { "os": "linux", "arch": "arm64" }
+  ],
+  "capabilities": [
+    {
+      "type": "watch_sync_provider.v1",
+      "id": "medialore",
+      "display_name": "Medialore",
+      "description": "Scrobbles live playback of movies and episodes to a self-hosted Medialore instance.",
+      "config_schema": [
+        {
+          "key": "medialore",
+          "title": "Your Medialore server",
+          "description": "Connection details for the Medialore server used by this profile.",
+          "json_schema": "{\"type\":\"object\",\"properties\":{\"base_url\":{\"type\":\"string\",\"format\":\"uri\"}},\"required\":[\"base_url\"],\"additionalProperties\":false}",
+          "required": true,
+          "admin_form": {
+            "fields": [
+              {
+                "key": "base_url",
+                "label": "Medialore server URL",
+                "description": "Root URL of your Medialore instance, as Silo reaches it. Webhook paths are added automatically.",
+                "control": "ADMIN_FORM_CONTROL_TEXT",
+                "placeholder": "https://medialore.example.com",
+                "required": true
+              }
+            ]
+          }
+        }
+      ],
+      "watch_sync_provider": {
+        "auth_methods": ["WATCH_SYNC_AUTH_METHOD_API_KEY"],
+        "scrobble_playback": true,
+        "supported_media_types": [
+          "WATCH_SYNC_MEDIA_TYPE_MOVIE",
+          "WATCH_SYNC_MEDIA_TYPE_EPISODE"
+        ],
+        "external_id_namespaces": ["tmdb", "imdb", "tvdb"],
+        "max_batch_size": 50
+      }
+    }
+  ],
+  "category": "Watch Providers",
+  "presentation": {
+    "display_name": "Medialore Watch Provider",
+    "summary": "Scrobble what you watch in Silo to a self-hosted Medialore instance.",
+    "description_markdown": "Forwards live playback start, pause, and stop events for movies and episodes to [Medialore](https://github.com/xinput/medialore). Medialore shows the title in its Now Playing banner while it plays and records it in your watch history once Silo counts it as finished.",
+    "setup_markdown": "1. In Medialore, open **Settings → Integrations** and copy the **Token**.\n2. Install this plugin in Silo.\n3. In the profile's watch-provider settings, connect Medialore with your Medialore server URL and that token.",
+    "homepage_url": "https://github.com/xinput/medialore",
+    "source_url": "https://github.com/xinput/silo-plugin-watchprovider-medialore",
+    "support_url": "https://github.com/xinput/silo-plugin-watchprovider-medialore/issues",
+    "changelog_url": "https://github.com/xinput/silo-plugin-watchprovider-medialore/releases",
+    "publisher_name": "xinput",
+    "publisher_url": "https://github.com/xinput",
+    "license_spdx": "AGPL-3.0-only"
+  }
+}

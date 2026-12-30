@@ -1,0 +1,112 @@
+name: Release
+
+# Auto-releases every push to main that passes CI: bumps the patch version in
+# manifest.json, tags it, builds the plugin binaries and publishes them as a
+# GitHub release. Versions are never bumped by hand.
+
+on:
+  # Runs only after CI passed for a push to main, so a broken commit never
+  # gets tagged or shipped.
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  GOWORK: "off"
+
+jobs:
+  release:
+    # The bump commit is pushed by this workflow. GitHub does not re-trigger
+    # workflows from GITHUB_TOKEN pushes; the author check is a safety net.
+    # Forks never release.
+    if: |
+      github.repository == 'xinput/silo-plugin-watchprovider-medialore' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_commit.author.email != '41898282+github-actions[bot]@users.noreply.github.com'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # Release exactly the commit CI tested. If main moved on meanwhile,
+          # the bump push below fails and the newer commit's run releases.
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Bump version
+        id: bump
+        run: |
+          set -euo pipefail
+          current=$(jq -r .version manifest.json)
+
+          # A version without a tag yet (the first release, or a minor or
+          # major bump made in a PR) is released as is.
+          if ! git rev-parse -q --verify "refs/tags/v${current}" >/dev/null; then
+            echo "version=${current}" >> "$GITHUB_OUTPUT"
+            echo "bumped=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          IFS='.' read -r major minor patch <<< "$current"
+          new="${major}.${minor}.$((patch + 1))"
+          # Rewrite only the version line, so the file keeps its layout.
+          sed -i -E "0,/\"version\": \"[^\"]+\"/s//\"version\": \"${new}\"/" manifest.json
+          test "$(jq -r .version manifest.json)" = "$new"
+
+          echo "version=${new}" >> "$GITHUB_OUTPUT"
+          echo "bumped=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build release notes
+        # Markdown notes grouped into Features, Fixes, Performance,
+        # Documentation and Maintenance (see the script header).
+        run: bash .github/scripts/release-notes.sh "release_notes.txt" "- First release: scrobble Silo playback to Medialore."
+
+      - name: Build binaries
+        run: make build-all VERSION=${{ steps.bump.outputs.version }}
+
+      - name: Check the built manifest
+        run: |
+          set -euo pipefail
+          got=$(./dist/plugin-linux-amd64 manifest | jq -r .version)
+          test "$got" = "${{ steps.bump.outputs.version }}"
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Commit version bump
+        if: steps.bump.outputs.bumped == 'true'
+        run: |
+          set -euo pipefail
+          git add manifest.json
+          git commit -m "chore: bump version to ${{ steps.bump.outputs.version }}"
+          git push origin HEAD:main
+
+      - name: Tag release
+        run: |
+          set -euo pipefail
+          tag="v${{ steps.bump.outputs.version }}"
+          git tag -a --cleanup=verbatim "$tag" -F release_notes.txt
+          git push origin "$tag"
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="v${{ steps.bump.outputs.version }}"
+          gh release create "$tag" --title "$tag" --notes-file release_notes.txt dist/plugin-* dist/checksums.txt
