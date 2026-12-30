@@ -22,30 +22,48 @@ type recordedRequest struct {
 	payload map[string]any
 }
 
-// fakeMedialore answers like Medialore's Jellyfin webhook: 401 for an unknown
-// token, then the status the test chooses.
+// fakeMedialore answers like Medialore's Silo webhook: 401 for an unknown
+// token, the username for GET, and "duplicate" for an event id it has seen.
+// status, when set, replaces the answer to every POST.
 type fakeMedialore struct {
 	mu       sync.Mutex
 	status   int
+	seen     map[string]bool
 	requests []recordedRequest
 }
 
 func newFakeMedialore(t *testing.T) (*fakeMedialore, *httptest.Server) {
 	t.Helper()
-	fake := &fakeMedialore{status: http.StatusOK}
+	fake := &fakeMedialore{seen: map[string]bool{}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		var payload map[string]any
 		_ = json.Unmarshal(body, &payload)
 		fake.mu.Lock()
+		defer fake.mu.Unlock()
 		fake.requests = append(fake.requests, recordedRequest{method: r.Method, path: r.URL.Path, payload: payload})
-		status := fake.status
-		fake.mu.Unlock()
-		if r.URL.Path != "/webhook/jellyfin/"+testToken {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/webhook/silo/"+testToken {
 			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"error": "invalid token"}`)
 			return
 		}
-		w.WriteHeader(status)
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, `{"username": "lore", "version": "2.0.60"}`)
+			return
+		}
+		if fake.status != 0 {
+			w.WriteHeader(fake.status)
+			_, _ = io.WriteString(w, `{"error": "nope"}`)
+			return
+		}
+		id, _ := payload["event_id"].(string)
+		if fake.seen[id] {
+			_, _ = io.WriteString(w, `{"status": "duplicate"}`)
+			return
+		}
+		fake.seen[id] = true
+		_, _ = io.WriteString(w, `{"status": "applied"}`)
 	}))
 	t.Cleanup(server.Close)
 	return fake, server
@@ -61,6 +79,12 @@ func (f *fakeMedialore) last(t *testing.T) recordedRequest {
 	return f.requests[len(f.requests)-1]
 }
 
+func (f *fakeMedialore) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.requests)
+}
+
 func authContext(baseURL string) *pluginv1.WatchSyncAuthenticatedContext {
 	return &pluginv1.WatchSyncAuthenticatedContext{
 		CapabilityId: capabilityID,
@@ -73,7 +97,7 @@ func authContext(baseURL string) *pluginv1.WatchSyncAuthenticatedContext {
 
 func movieEvent(op pluginv1.WatchSyncOperation) *pluginv1.WatchSyncEvent {
 	return &pluginv1.WatchSyncEvent{
-		EventId:         "evt-1",
+		EventId:         "evt-movie-" + op.String(),
 		Operation:       op,
 		OccurredAt:      timestamppb.Now(),
 		PositionSeconds: 600,
@@ -83,14 +107,14 @@ func movieEvent(op pluginv1.WatchSyncOperation) *pluginv1.WatchSyncEvent {
 			MediaType:   pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE,
 			Title:       "Independence Day",
 			Year:        1996,
-			ExternalIds: map[string]string{"tmdb": "602", "imdb": "tt0116629"},
+			ExternalIds: map[string]string{"tmdb": "602", "imdb": "tt0116629", "plex": "x"},
 		},
 	}
 }
 
 func episodeEvent(op pluginv1.WatchSyncOperation) *pluginv1.WatchSyncEvent {
 	return &pluginv1.WatchSyncEvent{
-		EventId:         "evt-2",
+		EventId:         "evt-episode-" + op.String(),
 		Operation:       op,
 		OccurredAt:      timestamppb.Now(),
 		PositionSeconds: 1300,
@@ -150,11 +174,11 @@ func TestExchangeAPIKeyChecksTokenAndStoresURL(t *testing.T) {
 	if got := resp.GetCredentials().GetSecretAttributes()[configBaseURL]; got != server.URL {
 		t.Fatalf("stored base URL = %q, want %q", got, server.URL)
 	}
-	if resp.GetAccount().GetExternalSubject() == "" {
-		t.Fatal("account has no external subject")
+	account := resp.GetAccount()
+	if account.GetUsername() != "lore" || account.GetExternalSubject() == "" {
+		t.Fatalf("account = %v", account)
 	}
-	req := fake.last(t)
-	if req.method != http.MethodPost || req.payload["Event"] != eventConnectionCheck {
+	if req := fake.last(t); req.method != http.MethodGet || req.path != "/webhook/silo/"+testToken {
 		t.Fatalf("check request = %+v", req)
 	}
 }
@@ -176,6 +200,23 @@ func TestExchangeAPIKeyRejectsWrongToken(t *testing.T) {
 	}
 }
 
+func TestExchangeAPIKeyRejectsNonMedialoreServer(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "<html>hello</html>")
+	}))
+	t.Cleanup(server.Close)
+	s := NewServer(server.Client())
+	resp, _ := s.ExchangeAPIKey(context.Background(), &pluginv1.WatchSyncExchangeAPIKeyRequest{
+		CapabilityId:   capabilityID,
+		ProviderConfig: &pluginv1.WatchSyncProviderConfig{Values: map[string]string{configBaseURL: server.URL}},
+		ApiKey:         testToken,
+	})
+	if resp.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT {
+		t.Fatalf("fault = %v, want PERMANENT", resp.GetFault())
+	}
+}
+
 func TestExchangeAPIKeyRejectsBadURL(t *testing.T) {
 	t.Parallel()
 	s := NewServer(nil)
@@ -191,83 +232,88 @@ func TestExchangeAPIKeyRejectsBadURL(t *testing.T) {
 	}
 }
 
-func TestScrobbleStartSendsJellyfinPlay(t *testing.T) {
+func TestScrobbleStartSendsStart(t *testing.T) {
 	t.Parallel()
 	fake, server := newFakeMedialore(t)
 	s := NewServer(server.Client())
-	resp := applyOne(t, s, server.URL, movieEvent(pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_START))
-	if got := status(t, resp); got != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
+	event := movieEvent(pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_START)
+	if got := status(t, applyOne(t, s, server.URL, event)); got != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
 		t.Fatalf("status = %v", got)
 	}
-	p := fake.last(t).payload
-	if p["Event"] != "Play" {
-		t.Fatalf("Event = %v", p["Event"])
+	req := fake.last(t)
+	p := req.payload
+	if req.method != http.MethodPost || p["event"] != "start" || p["event_id"] != event.GetEventId() || p["completed"] != false {
+		t.Fatalf("payload = %v", p)
 	}
-	item := p["Item"].(map[string]any)
-	if item["Type"] != "Movie" || item["Name"] != "Independence Day" {
-		t.Fatalf("item = %v", item)
+	if p["occurred_at"] != event.GetOccurredAt().AsTime().UTC().Format(time.RFC3339) {
+		t.Fatalf("occurred_at = %v", p["occurred_at"])
 	}
-	ids := item["ProviderIds"].(map[string]any)
-	if ids["Tmdb"] != "602" || ids["Imdb"] != "tt0116629" {
-		t.Fatalf("ProviderIds = %v", ids)
+	if p["position_seconds"].(float64) != 600 || p["duration_seconds"].(float64) != 6000 {
+		t.Fatalf("position = %v / %v", p["position_seconds"], p["duration_seconds"])
 	}
-	if item["RunTimeTicks"].(float64) != 6000*ticksPerSecond {
-		t.Fatalf("RunTimeTicks = %v", item["RunTimeTicks"])
+	media := p["media"].(map[string]any)
+	if media["type"] != "movie" || media["title"] != "Independence Day" || media["year"].(float64) != 1996 {
+		t.Fatalf("media = %v", media)
 	}
-	userData := item["UserData"].(map[string]any)
-	if userData["Played"] != false {
-		t.Fatalf("Play marked as played: %v", userData)
+	ids := media["ids"].(map[string]any)
+	if len(ids) != 2 || ids["tmdb"] != "602" || ids["imdb"] != "tt0116629" {
+		t.Fatalf("ids = %v", ids)
 	}
-	session := p["Session"].(map[string]any)
-	if session["DeviceName"] != "Silo" || session["PlayState"].(map[string]any)["PositionTicks"].(float64) != 600*ticksPerSecond {
-		t.Fatalf("session = %v", session)
+	if _, ok := media["series"]; ok {
+		t.Fatal("movie carries a series")
 	}
 }
 
-func TestScrobblePauseSendsPause(t *testing.T) {
+func TestPauseAndStopEvents(t *testing.T) {
 	t.Parallel()
 	fake, server := newFakeMedialore(t)
 	s := NewServer(server.Client())
+
 	status(t, applyOne(t, s, server.URL, movieEvent(pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_PAUSE)))
-	p := fake.last(t).payload
-	if p["Event"] != "Pause" || p["Session"].(map[string]any)["PlayState"].(map[string]any)["IsPaused"] != true {
-		t.Fatalf("payload = %v", p)
+	if p := fake.last(t).payload; p["event"] != "pause" || p["completed"] != false {
+		t.Fatalf("pause payload = %v", p)
+	}
+
+	status(t, applyOne(t, s, server.URL, movieEvent(pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP)))
+	if p := fake.last(t).payload; p["event"] != "stop" || p["completed"] != false {
+		t.Fatalf("unfinished stop payload = %v", p)
 	}
 }
 
-func TestCompletedStopIsPlayedWithoutResumePosition(t *testing.T) {
+func TestCompletedEpisodeStop(t *testing.T) {
 	t.Parallel()
 	fake, server := newFakeMedialore(t)
 	s := NewServer(server.Client())
 	status(t, applyOne(t, s, server.URL, episodeEvent(pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP)))
 	p := fake.last(t).payload
-	if p["Event"] != "Stop" {
-		t.Fatalf("Event = %v", p["Event"])
+	if p["event"] != "stop" || p["completed"] != true {
+		t.Fatalf("payload = %v", p)
 	}
-	item := p["Item"].(map[string]any)
-	if item["Type"] != "Episode" || item["SeriesName"] != "The King of Queens" ||
-		item["ParentIndexNumber"].(float64) != 1 || item["IndexNumber"].(float64) != 1 {
-		t.Fatalf("item = %v", item)
+	media := p["media"].(map[string]any)
+	if media["type"] != "episode" || media["season"].(float64) != 1 || media["episode"].(float64) != 1 {
+		t.Fatalf("media = %v", media)
 	}
-	userData := item["UserData"].(map[string]any)
-	if userData["Played"] != true || userData["PlaybackPositionTicks"].(float64) != 0 {
-		t.Fatalf("UserData = %v, want played with no resume position", userData)
+	if media["ids"].(map[string]any)["tvdb"] != "349232" {
+		t.Fatalf("episode ids = %v", media["ids"])
 	}
-	series := p["Series"].(map[string]any)["ProviderIds"].(map[string]any)
-	if series["Tvdb"] != "73641" || series["Tmdb"] != "2708" {
-		t.Fatalf("series ids = %v", series)
+	series := media["series"].(map[string]any)
+	seriesIDs := series["ids"].(map[string]any)
+	if series["title"] != "The King of Queens" || seriesIDs["tvdb"] != "73641" || seriesIDs["tmdb"] != "2708" {
+		t.Fatalf("series = %v", series)
 	}
 }
 
-func TestUnfinishedStopKeepsResumePosition(t *testing.T) {
+func TestRepeatedEventIsNoChange(t *testing.T) {
 	t.Parallel()
-	fake, server := newFakeMedialore(t)
+	_, server := newFakeMedialore(t)
 	s := NewServer(server.Client())
 	event := movieEvent(pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP)
-	status(t, applyOne(t, s, server.URL, event))
-	userData := fake.last(t).payload["Item"].(map[string]any)["UserData"].(map[string]any)
-	if userData["Played"] != false || userData["PlaybackPositionTicks"].(float64) != 600*ticksPerSecond {
-		t.Fatalf("UserData = %v", userData)
+	event.Completed = true
+	if got := status(t, applyOne(t, s, server.URL, event)); got != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
+		t.Fatalf("first delivery = %v, want APPLIED", got)
+	}
+	if got := status(t, applyOne(t, s, server.URL, event)); got != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE {
+		t.Fatalf("second delivery = %v, want NO_CHANGE", got)
 	}
 }
 
@@ -280,8 +326,8 @@ func TestStaleStartIsSkipped(t *testing.T) {
 	if got := status(t, applyOne(t, s, server.URL, event)); got != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE {
 		t.Fatalf("status = %v, want NO_CHANGE", got)
 	}
-	if len(fake.requests) != 0 {
-		t.Fatalf("stale start reached Medialore: %v", fake.requests)
+	if fake.count() != 0 {
+		t.Fatal("stale start reached Medialore")
 	}
 
 	stop := movieEvent(pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP)
@@ -300,13 +346,12 @@ func TestMediaWithoutUsableIDIsRejected(t *testing.T) {
 	episode := episodeEvent(pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP)
 	episode.Media.ExternalIds = map[string]string{"tmdb": "62085"}
 	for _, event := range []*pluginv1.WatchSyncEvent{movie, episode} {
-		resp := applyOne(t, s, server.URL, event)
-		if got := status(t, resp); got != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED {
+		if got := status(t, applyOne(t, s, server.URL, event)); got != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED {
 			t.Fatalf("status = %v, want REJECTED", got)
 		}
 	}
-	if len(fake.requests) != 0 {
-		t.Fatalf("unusable media reached Medialore: %v", fake.requests)
+	if fake.count() != 0 {
+		t.Fatal("unusable media reached Medialore")
 	}
 }
 
@@ -348,7 +393,7 @@ func TestTokenIsPathEscaped(t *testing.T) {
 	if fault != nil {
 		t.Fatal(fault)
 	}
-	if got, want := client.webhookURL(), "https://media.example.com/lore/webhook/jellyfin/a%2Fb%3Fc"; got != want {
+	if got, want := client.webhookURL(), "https://media.example.com/lore/webhook/silo/a%2Fb%3Fc"; got != want {
 		t.Fatalf("webhook URL = %q, want %q", got, want)
 	}
 }
