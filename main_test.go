@@ -7,7 +7,7 @@ import (
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/manifest"
 )
 
-func TestManifestIsScrobbleOnly(t *testing.T) {
+func TestManifestAdvertisesWhatTheProviderDoes(t *testing.T) {
 	t.Parallel()
 	parsed, err := manifest.Load(manifestJSON)
 	if err != nil {
@@ -25,9 +25,14 @@ func TestManifestIsScrobbleOnly(t *testing.T) {
 	if !d.GetScrobblePlayback() {
 		t.Fatal("scrobble_playback is off")
 	}
-	if d.GetImportWatched() || d.GetExportWatched() || d.GetImportProgress() || d.GetImportRatings() ||
-		d.GetExportRatings() || d.GetImportWatchlist() || d.GetExportWatchlist() || d.GetSyncDropped() {
-		t.Fatalf("manifest advertises more than scrobbling: %v", d)
+	if !d.GetImportWatched() || !d.GetImportProgress() || !d.GetExportWatched() {
+		t.Fatalf("manifest does not advertise watched import, progress import and watched export: %v", d)
+	}
+	// The provider sends no "unwatched" and syncs no favorites, watchlist,
+	// ratings or dropped shows.
+	if d.GetExportUnwatched() || d.GetImportRatings() || d.GetExportRatings() || d.GetImportWatchlist() ||
+		d.GetExportWatchlist() || d.GetImportFavorites() || d.GetExportFavorites() || d.GetSyncDropped() {
+		t.Fatalf("manifest advertises state the provider does not sync: %v", d)
 	}
 	media := map[pluginv1.WatchSyncMediaType]bool{}
 	for _, mediaType := range d.GetSupportedMediaTypes() {

@@ -14,6 +14,8 @@ const (
 	eventStart = "start"
 	eventPause = "pause"
 	eventStop  = "stop"
+	// A title marked watched in Silo, outside live playback.
+	eventWatched = "watched"
 )
 
 // siloEvent is one playback event in the format of Medialore's Silo
@@ -61,8 +63,8 @@ func finiteSeconds(value float64) float64 {
 	return value
 }
 
-// buildScrobblePayload turns a Silo scrobble event into a Medialore webhook
-// event. It returns a reason instead when Medialore could not use it.
+// buildScrobblePayload turns a Silo scrobble or mark-watched event into a
+// Medialore webhook event. It returns a reason instead when Medialore could not use it.
 func buildScrobblePayload(event *pluginv1.WatchSyncEvent) (*siloEvent, string) {
 	media := event.GetMedia()
 	if media == nil {
@@ -86,8 +88,11 @@ func buildScrobblePayload(event *pluginv1.WatchSyncEvent) (*siloEvent, string) {
 		payload.Event = eventStop
 		// Silo's completed flag is authoritative; Medialore trusts it.
 		payload.Completed = event.GetCompleted()
+	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED:
+		payload.Event = eventWatched
+		payload.Completed = true
 	default:
-		return nil, "Medialore accepts playback start, pause, and stop events only"
+		return nil, "Medialore accepts playback and mark-watched events only"
 	}
 	if occurred := event.GetOccurredAt(); occurred != nil && occurred.IsValid() {
 		payload.OccurredAt = occurred.AsTime().UTC().Format(time.RFC3339)
