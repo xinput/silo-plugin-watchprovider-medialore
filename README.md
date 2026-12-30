@@ -1,6 +1,6 @@
 # Medialore watch-provider plugin for Silo
 
-Scrobbles what you watch in [Silo](https://github.com/Silo-Server/silo-server) to a self-hosted [Medialore](https://github.com/xinput/medialore) instance, through Silo's `watch_sync_provider.v1` plugin contract.
+Syncs what you watch between [Silo](https://github.com/Silo-Server/silo-server) and a self-hosted [Medialore](https://github.com/xinput/medialore) instance, through Silo's `watch_sync_provider.v1` plugin contract.
 
 ## What it does
 
@@ -9,7 +9,13 @@ Scrobbles what you watch in [Silo](https://github.com/Silo-Server/silo-server) t
 - When Silo counts playback as finished, the stop is recorded in Medialore's watch history: a movie is marked completed, an episode is added to its season.
 - An unfinished stop keeps its resume position. Medialore tracks the title as in progress and does not log a watch.
 
-The plugin does not import anything from Medialore and does not export watch history in bulk. It forwards live playback only.
+It also covers the profile's sync toggles in Silo:
+
+- **Import watched history** (Gesehen-Verlauf importieren): Silo marks every movie and episode Medialore has logged as watched, dated by the last play. Silo skips titles it already has, and never unmarks a title Medialore does not list.
+- **Import paused progress** (Pausierten Fortschritt importieren): Silo takes Medialore's resume points when they are newer than its own. Medialore records them from Silo, Jellyfin and Plex, so a movie stopped in Jellyfin resumes at the same spot in Silo.
+- **Send watched changes** (Gesehen-Änderungen senden): a title marked watched in Silo is logged in Medialore. Silo never sends "unwatched".
+
+Silo imports on its hourly sync or on **Sync now**. Only titles Medialore tracks under a TMDB or TVDB id are imported; episodes are matched by their series id and season and episode numbers.
 
 ## How it talks to Medialore
 
@@ -17,6 +23,7 @@ The plugin posts each event to Medialore's Silo webhook, `POST <server>/webhook/
 
 - **Finished or not:** Medialore trusts Silo's decision. A stop that Silo counts as finished logs the watch; an unfinished stop or a start marks the title in progress; a pause changes only the Now Playing banner.
 - **Watch date:** each event carries the time it happened in Silo, so a stop delivered late is still dated when you watched.
+- **Watched marks:** sent as a `watched` event. Medialore skips a mark within 3 hours of a play it already logged, such as the one a finished stop logged.
 - **Retries:** each event carries Silo's event id. Medialore ignores an id it already applied and answers `duplicate`, which Silo records as no change, so a retry never logs a second watch.
 
 Titles are matched by their external ids:
@@ -30,6 +37,8 @@ A start or pause that Silo delivers more than 10 minutes late is skipped, so an 
 ## Requirements
 
 A Medialore release with the Silo webhook ([xinput/medialore#21](https://github.com/xinput/medialore/pull/21)). An older Medialore answers 404, and connecting fails with "Medialore Silo webhook not found".
+
+Importing and watched marks need a Medialore release with the Silo state endpoint, `GET <server>/webhook/silo/<token>/state` ([xinput/medialore#22](https://github.com/xinput/medialore/pull/22)). With an older one, the import fails with "Medialore has no Silo import endpoint".
 
 ## Setup
 

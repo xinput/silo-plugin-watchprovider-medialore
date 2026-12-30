@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ const testToken = "tok-123"
 type recordedRequest struct {
 	method  string
 	path    string
+	query   string
 	payload map[string]any
 }
 
@@ -30,6 +32,8 @@ type fakeMedialore struct {
 	status   int
 	seen     map[string]bool
 	requests []recordedRequest
+	// pages answers GET /state, keyed by "<kind>|<page>".
+	pages map[string]string
 }
 
 func newFakeMedialore(t *testing.T) (*fakeMedialore, *httptest.Server) {
@@ -41,8 +45,17 @@ func newFakeMedialore(t *testing.T) (*fakeMedialore, *httptest.Server) {
 		_ = json.Unmarshal(body, &payload)
 		fake.mu.Lock()
 		defer fake.mu.Unlock()
-		fake.requests = append(fake.requests, recordedRequest{method: r.Method, path: r.URL.Path, payload: payload})
+		fake.requests = append(fake.requests, recordedRequest{method: r.Method, path: r.URL.Path, query: r.URL.RawQuery, payload: payload})
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/webhook/silo/"+testToken+"/state" && r.Method == http.MethodGet {
+			answer, ok := fake.pages[r.URL.Query().Get("kind")+"|"+r.URL.Query().Get("page")]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = io.WriteString(w, answer)
+			return
+		}
 		if r.URL.Path != "/webhook/silo/"+testToken {
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = io.WriteString(w, `{"error": "invalid token"}`)
@@ -402,8 +415,131 @@ func TestOtherOperationsAreRejected(t *testing.T) {
 	t.Parallel()
 	_, server := newFakeMedialore(t)
 	s := NewServer(server.Client())
-	event := movieEvent(pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED)
+	event := movieEvent(pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_ADD_FAVORITE)
 	if got := status(t, applyOne(t, s, server.URL, event)); got != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED {
 		t.Fatalf("status = %v, want REJECTED", got)
+	}
+}
+
+func TestMarkWatchedSendsWatched(t *testing.T) {
+	t.Parallel()
+	fake, server := newFakeMedialore(t)
+	s := NewServer(server.Client())
+	event := movieEvent(pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED)
+	// A mark can be old; it is not live playback, so it is still sent.
+	event.OccurredAt = timestamppb.New(time.Date(2025, 1, 2, 3, 4, 0, 0, time.UTC))
+	if got := status(t, applyOne(t, s, server.URL, event)); got != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
+		t.Fatalf("status = %v, want APPLIED", got)
+	}
+	sent := fake.last(t).payload
+	if sent["event"] != "watched" || sent["completed"] != true || sent["occurred_at"] != "2025-01-02T03:04:00Z" {
+		t.Fatalf("payload = %v", sent)
+	}
+}
+
+func listState(t *testing.T, s *Server, baseURL string, kind pluginv1.WatchSyncRemoteStateKind, page string) *pluginv1.WatchSyncListRemoteStateResponse {
+	t.Helper()
+	resp, err := s.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{
+		Context:    authContext(baseURL),
+		PageToken:  page,
+		PageSize:   2,
+		StateKinds: []pluginv1.WatchSyncRemoteStateKind{kind},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+func TestListRemoteStateWatchedPages(t *testing.T) {
+	t.Parallel()
+	fake, server := newFakeMedialore(t)
+	fake.pages = map[string]string{
+		"watched|": `{"items": [
+			{"key": "movie:tmdb:603", "type": "movie", "title": "The Matrix", "year": 1999,
+			 "ids": {"tmdb": "603"}, "watched": {"play_count": 2, "last_watched_at": "2026-12-20T21:00:00+00:00"}},
+			{"key": "movie:tmdb:604", "type": "movie", "ids": {"tmdb": "604"},
+			 "watched": {"play_count": 1, "last_watched_at": null}}
+		], "next_page": "episode:0"}`,
+		"watched|episode:0": `{"items": [
+			{"key": "episode:tmdb:1668:1:2", "type": "episode", "title": "Friends", "ids": {},
+			 "series": {"ids": {"tmdb": "1668"}}, "season": 1, "episode": 2,
+			 "watched": {"play_count": 1, "last_watched_at": "2026-12-01T20:00:00+00:00"}}
+		], "next_page": null}`,
+	}
+	s := NewServer(server.Client())
+	watched := pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_WATCHED
+
+	first := listState(t, s, server.URL, watched, "")
+	if first.GetFault() != nil {
+		t.Fatalf("fault = %v", first.GetFault())
+	}
+	if !strings.Contains(fake.last(t).query, "limit=2") {
+		t.Fatalf("query = %q, want the host's page size", fake.last(t).query)
+	}
+	if len(first.GetItems()) != 1 || len(first.GetWarnings()) != 1 {
+		t.Fatalf("items = %v, warnings = %v; want the undated movie skipped", first.GetItems(), first.GetWarnings())
+	}
+	movie := first.GetItems()[0]
+	if movie.GetProviderItemKey() != "movie:tmdb:603" || movie.GetMedia().GetExternalIds()["tmdb"] != "603" ||
+		movie.GetWatched().GetPlayCount() != 2 ||
+		!movie.GetWatched().GetLastWatchedAt().AsTime().Equal(time.Date(2026, 12, 20, 21, 0, 0, 0, time.UTC)) {
+		t.Fatalf("movie = %v", movie)
+	}
+	if first.GetNextPageToken() != "episode:0" || first.GetCompleteSnapshot() || first.GetNextCursor() != "" {
+		t.Fatalf("page = %v, want a delta continuing at episode:0", first)
+	}
+
+	second := listState(t, s, server.URL, watched, first.GetNextPageToken())
+	if len(second.GetItems()) != 1 || second.GetNextPageToken() != "" {
+		t.Fatalf("second page = %v", second)
+	}
+	episode := second.GetItems()[0].GetMedia()
+	if episode.GetMediaType() != pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE ||
+		episode.GetSeriesExternalIds()["tmdb"] != "1668" || episode.GetSeasonNumber() != 1 || episode.GetEpisodeNumber() != 2 {
+		t.Fatalf("episode = %v", episode)
+	}
+}
+
+func TestListRemoteStateProgress(t *testing.T) {
+	t.Parallel()
+	fake, server := newFakeMedialore(t)
+	fake.pages = map[string]string{
+		"progress|": `{"items": [
+			{"key": "movie:tmdb:603", "type": "movie", "ids": {"tmdb": "603"},
+			 "progress": {"percent": 42.5, "paused_at": "2026-12-02T18:30:00+00:00"}},
+			{"key": "movie:tmdb:604", "type": "movie", "ids": {"tmdb": "604"},
+			 "progress": {"percent": 100, "paused_at": "2026-12-02T18:30:00+00:00"}}
+		], "next_page": null}`,
+	}
+	s := NewServer(server.Client())
+	resp := listState(t, s, server.URL, pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_PROGRESS, "")
+	if resp.GetFault() != nil || len(resp.GetItems()) != 1 {
+		t.Fatalf("resp = %v, want one item", resp)
+	}
+	progress := resp.GetItems()[0].GetProgress()
+	if progress.GetProgressPercent() != 42.5 || progress.GetPausedAt() == nil || resp.GetItems()[0].GetWatched() != nil {
+		t.Fatalf("progress = %v", progress)
+	}
+}
+
+func TestListRemoteStateOldMedialore(t *testing.T) {
+	t.Parallel()
+	_, server := newFakeMedialore(t)
+	s := NewServer(server.Client())
+	resp := listState(t, s, server.URL, pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_WATCHED, "")
+	if resp.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT ||
+		!strings.Contains(resp.GetFault().GetSafeMessage(), "update Medialore") {
+		t.Fatalf("fault = %v", resp.GetFault())
+	}
+}
+
+func TestListRemoteStateRejectsOtherKinds(t *testing.T) {
+	t.Parallel()
+	_, server := newFakeMedialore(t)
+	s := NewServer(server.Client())
+	resp := listState(t, s, server.URL, pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_RATING, "")
+	if resp.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_REQUEST {
+		t.Fatalf("fault = %v", resp.GetFault())
 	}
 }

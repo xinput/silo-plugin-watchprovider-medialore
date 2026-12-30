@@ -18,8 +18,11 @@ import (
 
 const (
 	defaultRequestTimeout = 20 * time.Second
-	// Medialore answers with a small JSON object. More than this is not read.
+	// Medialore answers an event with a small JSON object. More than this is
+	// not read.
 	maxResponseBytes = 64 << 10
+	// A page of imported state holds up to maxStatePageSize titles.
+	maxStateResponseBytes = 8 << 20
 )
 
 // apiClient talks to one Medialore user's Silo webhook URL. Medialore
@@ -64,9 +67,19 @@ func newAPIClient(rawBaseURL, token string, httpClient *http.Client) (*apiClient
 }
 
 func (c *apiClient) webhookURL() string {
+	return c.endpoint("", nil)
+}
+
+// stateURL is where Medialore lists watch state for Silo to import.
+func (c *apiClient) stateURL(query url.Values) string {
+	return c.endpoint("/state", query)
+}
+
+func (c *apiClient) endpoint(suffix string, query url.Values) string {
 	u := *c.baseURL
-	u.Path = c.baseURL.Path + "/webhook/silo/" + c.token
-	u.RawPath = c.baseURL.EscapedPath() + "/webhook/silo/" + url.PathEscape(c.token)
+	u.Path = c.baseURL.Path + "/webhook/silo/" + c.token + suffix
+	u.RawPath = c.baseURL.EscapedPath() + "/webhook/silo/" + url.PathEscape(c.token) + suffix
+	u.RawQuery = query.Encode()
 	return u.String()
 }
 
@@ -89,19 +102,63 @@ func (c *apiClient) post(ctx context.Context, payload any) (webhookResult, *plug
 	if err != nil {
 		return result, invalidRequestFault("could not encode the Medialore webhook payload")
 	}
-	fault := c.do(ctx, http.MethodPost, bytes.NewReader(body), &result)
+	fault := c.do(ctx, http.MethodPost, c.webhookURL(), bytes.NewReader(body), &result, maxResponseBytes)
+	return result, fault
+}
+
+// statePage is Medialore's answer to GET <webhook URL>/state.
+type statePage struct {
+	Items    []stateItem `json:"items"`
+	NextPage *string     `json:"next_page"`
+}
+
+type stateItem struct {
+	Key      string            `json:"key"`
+	Type     string            `json:"type"`
+	Title    string            `json:"title"`
+	Year     int32             `json:"year"`
+	IDs      map[string]string `json:"ids"`
+	Series   *siloSeries       `json:"series"`
+	Season   *int32            `json:"season"`
+	Episode  *int32            `json:"episode"`
+	Watched  *stateWatched     `json:"watched"`
+	Progress *stateProgress    `json:"progress"`
+}
+
+type stateWatched struct {
+	PlayCount     int32  `json:"play_count"`
+	LastWatchedAt string `json:"last_watched_at"`
+}
+
+type stateProgress struct {
+	Percent  float64 `json:"percent"`
+	PausedAt string  `json:"paused_at"`
+}
+
+// state reads one page of the user's watch state of the given kind
+// ("watched" or "progress").
+func (c *apiClient) state(ctx context.Context, kind, page string, limit int) (statePage, *pluginv1.WatchSyncFault) {
+	var result statePage
+	query := url.Values{"kind": {kind}, "limit": {strconv.Itoa(limit)}}
+	if page != "" {
+		query.Set("page", page)
+	}
+	fault := c.do(ctx, http.MethodGet, c.stateURL(query), nil, &result, maxStateResponseBytes)
+	if fault != nil && strings.Contains(fault.GetSafeMessage(), "HTTP 404") {
+		fault = permanentFault("Medialore has no Silo import endpoint (HTTP 404); update Medialore")
+	}
 	return result, fault
 }
 
 // account checks the token and returns the Medialore user it belongs to.
 func (c *apiClient) account(ctx context.Context) (accountInfo, *pluginv1.WatchSyncFault) {
 	var info accountInfo
-	fault := c.do(ctx, http.MethodGet, nil, &info)
+	fault := c.do(ctx, http.MethodGet, c.webhookURL(), nil, &info, maxResponseBytes)
 	return info, fault
 }
 
-func (c *apiClient) do(ctx context.Context, method string, body io.Reader, out any) *pluginv1.WatchSyncFault {
-	req, err := http.NewRequestWithContext(ctx, method, c.webhookURL(), body)
+func (c *apiClient) do(ctx context.Context, method, target string, body io.Reader, out any, limit int64) *pluginv1.WatchSyncFault {
+	req, err := http.NewRequestWithContext(ctx, method, target, body)
 	if err != nil {
 		return invalidRequestFault("could not build the Medialore webhook request")
 	}
@@ -119,7 +176,7 @@ func (c *apiClient) do(ctx context.Context, method string, body io.Reader, out a
 		return temporaryFault("could not reach the Medialore server", 0)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, limit))
 	if fault := faultForStatus(resp); fault != nil {
 		return fault
 	}
@@ -154,7 +211,7 @@ func faultForStatus(resp *http.Response) *pluginv1.WatchSyncFault {
 		}
 	case status == http.StatusBadRequest || status == http.StatusMethodNotAllowed ||
 		status == http.StatusRequestEntityTooLarge || status == http.StatusUnprocessableEntity:
-		return invalidRequestFault(fmt.Sprintf("Medialore refused the playback event (HTTP %d)", status))
+		return invalidRequestFault(fmt.Sprintf("Medialore refused the request (HTTP %d)", status))
 	default:
 		return temporaryFault(fmt.Sprintf("Medialore answered HTTP %d", status), 0)
 	}

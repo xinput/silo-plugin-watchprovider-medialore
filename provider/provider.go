@@ -1,15 +1,19 @@
 // Package provider implements Silo's watch_sync_provider.v1 contract for
-// Medialore. It forwards live playback to Medialore's Silo webhook, which
-// drives Medialore's Now Playing banner and records finished watches.
+// Medialore. It forwards live playback and watched marks to Medialore's Silo
+// webhook, which drives Medialore's Now Playing banner and records finished
+// watches, and imports Medialore's watch history and resume points.
 package provider
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
@@ -26,6 +30,12 @@ const (
 	// before the deadline, so the results still reach the host.
 	syncBudget         = 90 * time.Second
 	syncDeadlineMargin = 5 * time.Second
+
+	// Kinds of Medialore's state endpoint, and the most titles it returns
+	// per page.
+	stateKindWatched  = "watched"
+	stateKindProgress = "progress"
+	maxStatePageSize  = 1000
 )
 
 // Server serves the WatchSyncProvider service.
@@ -88,16 +98,158 @@ func (s *Server) GetAccount(ctx context.Context, req *pluginv1.WatchSyncGetAccou
 	return &pluginv1.WatchSyncGetAccountResponse{Account: account, Fault: fault}, nil
 }
 
-// ListRemoteState is not supported: Medialore offers no API to read watch
-// history back, and the manifest advertises no import.
-func (s *Server) ListRemoteState(context.Context, *pluginv1.WatchSyncListRemoteStateRequest) (*pluginv1.WatchSyncListRemoteStateResponse, error) {
-	return &pluginv1.WatchSyncListRemoteStateResponse{
-		Fault: invalidRequestFault("Medialore does not support importing state"),
-	}, nil
+// ListRemoteState imports one page of the user's Medialore state: watched
+// movies and episodes, or resume points. Medialore lists its whole state on
+// every traversal, so each traversal is a delta and keeps no cursor: Silo
+// skips titles it already has and never unmarks a title that is missing.
+func (s *Server) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncListRemoteStateRequest) (*pluginv1.WatchSyncListRemoteStateResponse, error) {
+	client, fault := s.authenticatedClient(req.GetContext())
+	if fault != nil {
+		return &pluginv1.WatchSyncListRemoteStateResponse{Fault: fault}, nil
+	}
+	kind, fault := stateKind(req.GetStateKinds())
+	if fault != nil {
+		return &pluginv1.WatchSyncListRemoteStateResponse{Fault: fault}, nil
+	}
+	limit := int(req.GetPageSize())
+	if limit < 1 || limit > maxStatePageSize {
+		limit = maxStatePageSize
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, defaultRequestTimeout)
+	defer cancel()
+	page, fault := client.state(ctx, kind, req.GetPageToken(), limit)
+	if fault != nil {
+		return &pluginv1.WatchSyncListRemoteStateResponse{Fault: fault}, nil
+	}
+
+	response := &pluginv1.WatchSyncListRemoteStateResponse{
+		Items: make([]*pluginv1.WatchSyncRemoteState, 0, len(page.Items)),
+	}
+	skipped := 0
+	for _, item := range page.Items {
+		state := remoteState(item, kind)
+		if state == nil {
+			skipped++
+			continue
+		}
+		response.Items = append(response.Items, state)
+	}
+	if skipped > 0 {
+		response.Warnings = append(response.Warnings,
+			fmt.Sprintf("Skipped %d Medialore titles without a usable id or date", skipped))
+	}
+	if page.NextPage != nil && *page.NextPage != "" {
+		if *page.NextPage == req.GetPageToken() {
+			return &pluginv1.WatchSyncListRemoteStateResponse{
+				Fault: permanentFault("Medialore returned the same page twice"),
+			}, nil
+		}
+		response.NextPageToken = *page.NextPage
+	}
+	return response, nil
 }
 
-// ApplyEvents sends each playback event to Medialore in order, one webhook
-// per event.
+// stateKind returns the Medialore kind for the state family the host asks
+// for. The host asks for one family per traversal.
+func stateKind(kinds []pluginv1.WatchSyncRemoteStateKind) (string, *pluginv1.WatchSyncFault) {
+	if len(kinds) == 0 {
+		return stateKindWatched, nil
+	}
+	if len(kinds) > 1 {
+		return "", invalidRequestFault("Medialore lists one state kind at a time")
+	}
+	switch kinds[0] {
+	case pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_WATCHED:
+		return stateKindWatched, nil
+	case pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_PROGRESS:
+		return stateKindProgress, nil
+	default:
+		return "", invalidRequestFault("Medialore imports watched state and resume points only")
+	}
+}
+
+// remoteState converts one Medialore title, or returns nil when Silo could
+// not use it.
+func remoteState(item stateItem, kind string) *pluginv1.WatchSyncRemoteState {
+	key := strings.TrimSpace(item.Key)
+	if key == "" {
+		return nil
+	}
+	media := &pluginv1.WatchSyncMedia{
+		Title:       item.Title,
+		ExternalIds: externalIDs(item.IDs),
+	}
+	switch item.Type {
+	case "movie":
+		media.MediaType = pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE
+		media.Year = item.Year
+		if len(media.ExternalIds) == 0 {
+			return nil
+		}
+	case "episode":
+		media.MediaType = pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE
+		if item.Series != nil {
+			media.SeriesTitle = item.Series.Title
+			media.SeriesExternalIds = externalIDs(item.Series.IDs)
+		}
+		if item.Season != nil && item.Episode != nil {
+			media.SeasonNumber = *item.Season
+			media.EpisodeNumber = *item.Episode
+		}
+		hasSeriesMatch := len(media.SeriesExternalIds) > 0 && media.EpisodeNumber > 0
+		if !hasSeriesMatch && len(media.ExternalIds) == 0 {
+			return nil
+		}
+	default:
+		return nil
+	}
+
+	state := &pluginv1.WatchSyncRemoteState{ProviderItemKey: key, Media: media}
+	switch kind {
+	case stateKindWatched:
+		at := parseTime(item.Watched.lastWatchedAt())
+		if item.Watched == nil || item.Watched.PlayCount < 1 || at == nil {
+			return nil
+		}
+		state.Watched = &pluginv1.WatchSyncRemoteWatchedState{
+			PlayCount:     item.Watched.PlayCount,
+			LastWatchedAt: at,
+		}
+	case stateKindProgress:
+		if item.Progress == nil {
+			return nil
+		}
+		at := parseTime(item.Progress.PausedAt)
+		percent := item.Progress.Percent
+		if at == nil || math.IsNaN(percent) || percent <= 0 || percent >= 100 {
+			return nil
+		}
+		state.Progress = &pluginv1.WatchSyncRemoteProgressState{
+			ProgressPercent: percent,
+			PausedAt:        at,
+		}
+	}
+	return state
+}
+
+func (w *stateWatched) lastWatchedAt() string {
+	if w == nil {
+		return ""
+	}
+	return w.LastWatchedAt
+}
+
+func parseTime(value string) *timestamppb.Timestamp {
+	parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(value))
+	if err != nil {
+		return nil
+	}
+	return timestamppb.New(parsed)
+}
+
+// ApplyEvents sends each playback or mark-watched event to Medialore in
+// order, one webhook per event.
 func (s *Server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEventsRequest) (*pluginv1.WatchSyncApplyEventsResponse, error) {
 	client, fault := s.authenticatedClient(req.GetContext())
 	if fault != nil {
